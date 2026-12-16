@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_DOCS_DIR = Path(__file__).parent / "docs"
-SUPPORTED_SUFFIXES = {".md", ".txt"}
+SUPPORTED_SUFFIXES = {".pdf", ".md", ".txt"}
 DATABASE_URL = os.environ.get(
     "DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/screen"
 )
@@ -78,44 +78,48 @@ STORE: list[Chunk] = []
 
 
 # --------------------------------------------------------------------------- #
-# TODO(candidate): implement these
+# Implemented in rag.py (shared with ingest.py / query.py); thin wrappers here
+# so ``python screen.py`` keeps working as the original entry point.
 # --------------------------------------------------------------------------- #
 def load_documents(docs_dir: Path) -> list[Document]:
-    """Read every supported file under ``docs_dir`` and return Documents.
+    """Read every supported file (.pdf/.md/.txt, recursive, sorted) under ``docs_dir``.
 
-    Think about: recursion, encoding errors, empty files, deterministic order.
+    PDFs are parsed layout-aware (columns, tables, footnotes); ``text`` here is
+    a flattened view for inspection. Chunking works from the parsed structure.
     """
-    raise NotImplementedError("TODO(candidate): implement load_documents")
+    import rag
+
+    docs = []
+    for path in rag.list_documents(docs_dir):
+        parsed = rag.parse_document(path)
+        if parsed is None:
+            continue
+        text = "\n\n".join(c["text"] for c in rag.chunk_document(parsed))
+        docs.append(Document(path=path, text=text))
+    return docs
 
 
 def chunk_text(text: str, source: str) -> list[dict[str, Any]]:
-    """Split ``text`` into chunks.
+    """Structure-aware chunking for plain text; PDFs use rag.chunk_document."""
+    import rag
 
-    Return a list of dicts, each with at least ``{"text": str}`` plus any
-    metadata you want to keep (e.g. char offsets, section heading).
-
-    Think about: chunk size and overlap, respecting structure (headings,
-    paragraphs, code blocks, lists) instead of cutting mid-sentence, and what
-    happens to very short or very long sections.
-    """
-    raise NotImplementedError("TODO(candidate): implement chunk_text")
+    return rag.chunk_text(text, source)
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Return one embedding vector per input text, in the same order.
+    """Local BAAI/bge-small-en-v1.5 embeddings (384-d, normalised), batched."""
+    import rag
 
-    Think about: batching, rate limits / retries, API errors, and keeping the
-    vector dimensionality consistent.
-    """
-    raise NotImplementedError("TODO(candidate): implement embed_texts")
+    return rag.embed_texts(texts)
 
 
 def ingest(docs_dir: Path) -> None:
-    """Load, chunk and embed all documents, appending Chunks to ``STORE``.
+    """Load, chunk and embed all documents into ``STORE``. Idempotent: chunk
+    ids are deterministic and existing ids are replaced, never duplicated."""
+    import rag
 
-    Should be safe to call twice (no duplicate chunks).
-    """
-    raise NotImplementedError("TODO(candidate): implement ingest")
+    fresh = {c.id: c for c in rag.build_chunks(docs_dir)}
+    STORE[:] = [c for c in STORE if c.id not in fresh] + list(fresh.values())
 
 
 # --------------------------------------------------------------------------- #
@@ -209,7 +213,15 @@ def pg_load(url: str = DATABASE_URL) -> list[Chunk]:
             "SELECT id, text, metadata, embedding FROM chunks ORDER BY id"
         ).fetchall()
     return [Chunk(id=r[0], text=r[1], metadata=r[2],
-                  embedding=[float(x) for x in r[3]]) for r in rows]
+                  embedding=vector_to_list(r[3])) for r in rows]
+
+
+def vector_to_list(v: Any) -> list[float]:
+    """pgvector >= 0.4 returns a ``Vector`` object (not iterable) when numpy
+    isn't registered; older versions return a numpy array or list."""
+    if hasattr(v, "to_list"):
+        v = v.to_list()
+    return [float(x) for x in v]
 
 
 # --------------------------------------------------------------------------- #

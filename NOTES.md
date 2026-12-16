@@ -1,0 +1,217 @@
+# NOTES
+
+## Running it
+
+```bash
+pip install -r requirements.txt
+python ingest.py --show                     # parse, chunk, embed -> .index/index.json, print the store
+python query.py "What is the FL approval number for the Impervia sliding patio door?"
+python query.py --rerank -k 3 "What does a Defender Series window cost per square foot?"
+python query.py                             # interactive
+python evaluate.py -k 3 -v                  # score against SAMPLE_QUESTIONS.md
+```
+
+pgvector (optional): `docker compose up -d --wait`, then `python ingest.py --store postgres`
+and `python query.py --store postgres [--rerank] "..."`. `python screen.py [--store postgres]`
+still works. Its TODO functions now call the same pipeline.
+
+The first run downloads two small local models from Hugging Face. Both run on CPU through
+ONNX, with no torch and no API key:
+`BAAI/bge-small-en-v1.5` for embeddings (384-d, ~130 MB) and
+`Xenova/ms-marco-MiniLM-L-6-v2` as an optional cross-encoder reranker (~80 MB).
+Ingest takes about 11 s, mostly model load. A query takes about 1 s.
+
+| File | Role |
+|---|---|
+| `rag.py` | Pipeline: layout-aware PDF parsing, chunking, embedding, index persistence, hybrid search, rerank |
+| `ingest.py` | CLI: build or refresh the index (file, optionally also pgvector) |
+| `query.py` | CLI: top-k chunks with source, page, section and scores; low-confidence warning |
+| `evaluate.py` | Scores retrieval against the answer key, compared with a naive baseline |
+
+## What the documents look like (and why that drives everything)
+
+These are two marketing spec sheets, not prose. Plain `extract_text()` breaks them in four ways:
+
+* **Multi-column layout.** Reading left to right across the page interleaves columns. On
+  Impervia p.2, every spec-table row comes out glued to a line of the hardware text beside it.
+* **Tables.** Their headers span two lines and aren't ruled, so a row like
+  `Double-Hung 17.875" 28.75" 53.125" ...` means nothing without its column names.
+* **Footnotes.** They're printed in 3–5 pt type, sometimes on a different page from the claim
+  (Impervia's are all on p.3). They're tied to the claim only by a superscript ("73x more
+  impact resistant²").
+* **Captions and callouts.** Swatch labels ("White", "Bronze") and big-type callouts ("73x")
+  are separate floating text boxes.
+
+## Parsing
+
+PyMuPDF provides positioned text blocks with font sizes and a superscript flag. pdfplumber
+provides table cells: PyMuPDF split `17.875"` across two cells in the Defender table, and
+pdfplumber did not.
+
+1. **Footnote markers.** Superscript digit spans become `[n]` markers and are recorded as
+   references. This stops `Screens⁴` from fusing into "Screens4". Table cells get the same
+   treatment by character size, so `37-1/2"⁸` becomes `37-1/2"[8]`.
+2. **Block classification** uses font size relative to the page's dominant body size:
+   * *footnote*: ≤ 5.5 pt and starting with its number.
+   * *heading*: ≥ 1.25× body size and short.
+   * *body*: everything else.
+
+   A "heading" with nothing under it is demoted to body text. That's how the large
+   "73x / 7.8x / 19x" callouts on Impervia p.2 stay in the index instead of disappearing.
+3. **Columns.** Gutters are vertical strips that no block crosses. Gutters that would create a
+   column narrower than 15% of the page are ignored, because those separate a row label from
+   its value, not two columns.
+4. **Sections.** Each body block belongs to the nearest heading above it *in the same column*.
+   Blocks inside a section are read in visual rows, so a label like "InsulShield Low-E Glass"
+   stays next to its value.
+5. **Tables.** Table text is removed from the body flow. Headers are rebuilt from the words
+   just above the table, assigned to columns by x-position. Characters are assigned to cells
+   by their centre point; otherwise the "." of `.13-.61` is lost when it straddles a cell border.
+
+Boilerplate pointers ("1, 2 See back cover for disclosures.") are dropped. The real
+footnote text is indexed.
+
+## Chunking: the rationale
+
+The aim is for one chunk to be one self-contained fact: something a reader, or an LLM, can
+use without seeing the page. There are three chunk types:
+
+| Type | Unit | Why |
+|---|---|---|
+| `table_row` | One row, written as `Header: value \| Header: value ...` | A row is the natural answer unit (Q2, Q7). Repeating the headers in every row means a chunk boundary can never separate "Double-Hung" from `53.125"`, and the column names make the numbers retrievable by meaning ("maximum width"). A `table_summary` chunk per table lists all the rows for "which styles are available" questions. |
+| `footnote` | One footnote, on the page where it's printed | The answer key expects the footnote's own page (Q3 → Defender p.1, Q4 → Impervia p.3). A short, single-topic chunk also embeds sharply. |
+| `text` | A section's text in reading order, packed greedily from bullet items up to ~900 characters | Each bullet is one claim with a bold lead-in, so bullets are kept whole. Sentence splitting is the fallback only when a single unit is too long. |
+
+Two additions make chunks self-describing:
+
+* **Context header.** Every chunk starts with `"<doc title> > <section> (page N)"`, e.g.
+  `Pella Impervia > Color & Finishes (page 2)`. Spec sheets repeat generic phrases
+  ("Color-Matched Finishes: White ..." appears five times). Without the product name and
+  section, those chunks can't be told apart, and Q8 ("Defender *vs* Impervia colours")
+  needs the product name in the embedding.
+* **Footnote resolution.** When a chunk cites `[n]`, the footnote text is appended to it:
+  `Footnotes: [2] Impact testing ... ASTM D256, Method C`. The evidence then travels with
+  the claim, even when the footnote is printed two pages later. The footnote also stays
+  indexed on its own page, so both "where is the claim" and "where is the disclosure" work.
+
+**No overlap.** Overlap is a hedge against cutting through a sentence at an arbitrary
+position. Here the boundaries are structural (row, bullet, footnote, section), and the
+context header supplies what overlap would otherwise carry. Overlap would mostly mean
+duplicate near-identical hits in the top-k.
+
+**Size.** Section text is capped at 900 characters (~200 tokens). Footnote appendices can
+take a chunk to about 1,300 characters (~300 tokens), still well under bge's 512-token
+limit. The median chunk is ~280 characters. Small chunks suit fact-lookup questions on
+documents this dense. The cost is that broad questions need a larger k.
+
+## Retrieval
+
+* **Dense.** Cosine similarity on normalised bge embeddings, with BGE's query instruction
+  prefix on the query only (fastembed doesn't add it).
+* **Hybrid (default).** Dense plus a small in-house BM25, fused with reciprocal-rank fusion.
+  BM25 catches exact tokens that a 384-d model blurs: FL numbers, "ASTM D256",
+  "double-hung". RRF combines rankings rather than scores, so nothing needs calibrating.
+* **`--rerank`.** A cross-encoder re-scores the top 20 hybrid candidates, reading question and
+  chunk together. It's the most precise mode, and it gives a score that can be thresholded:
+  if the best chunk scores below 0, `query.py` prints a warning that the documents probably
+  don't contain the answer. On the sample set, answerable questions score 4.8–8.3 and the
+  "price per square foot" negative scores −1.4. That threshold comes from 9 questions, so
+  it's a starting point, not a tuned value.
+
+## Storage
+
+The default store is in memory plus a JSON file (`.index/index.json`) holding the text,
+metadata and vectors. The file carries a fingerprint: a hash of the document bytes, the
+model, the chunk size and `INDEX_VERSION`. `query.py` reuses the index when the fingerprint
+matches and otherwise re-ingests in-process. Separate processes share the work, and the
+index can't silently go stale. For 69 vectors, brute-force cosine search in Python takes
+microseconds. A database would be overkill for this corpus, but the code path exists:
+
+`--store postgres` upserts into pgvector, deletes rows whose ids no longer exist (stale
+chunks after a document edit), adds an HNSW cosine index, and searches with `<=>`. Chunk ids
+are `<doc>::<index>::<content-hash>`, so re-ingesting is idempotent. A changed chunk gets a
+new id and the old row is removed.
+
+## Results (`python evaluate.py -k 3`)
+
+The strictest view: only 3 results per question.
+
+| config | all@3 | any@3 | MRR | evidence@3 |
+|---|---|---|---|---|
+| naive: raw page text, 800/100 char windows, dense | 0.75 | 0.88 | 0.81 | 0.75 |
+| naive + rerank | 0.88 | 1.00 | 0.92 | 0.75 |
+| **structured, dense** | 0.75 | 1.00 | 1.00 | 0.88 |
+| **structured, hybrid** | 0.88 | 1.00 | 1.00 | **1.00** |
+| **structured, hybrid + rerank** | **1.00** | **1.00** | **1.00** | **1.00** |
+
+* **all@3**: every expected (source, page) appears, e.g. both Q4 pages and both Q8 documents.
+* **evidence@3**: the answer's evidence appears *intact in a single chunk*, e.g.
+  "double" + `53.125` together, or "ASTM D256" + "10 samples" together. This is the metric
+  that matters if an LLM writes the answer. Page-level hit rate flatters the naive baseline
+  because these files have only 2–3 pages.
+* At k=5 every structured configuration scores 1.00 on all metrics. The naive baseline
+  scores 0.75 evidence@5 with dense retrieval.
+
+**What each layer fixed.**
+
+* **Structured chunking (Q2).** Naive chunking loses Q2 because the Double-Hung row sits
+  inside a chunk dominated by interleaved glass-type text from the next column.
+* **Footnote resolution (Q4).** Q4 has evidence at k=3 even with dense alone, although the
+  p.3 footnote chunk isn't retrieved. The p.1 "73x" chunk carries its resolved footnote
+  ("ASTM D256, Method C, 10 samples").
+* **BM25 (Q8).** Dense misses Q8: after Defender's Colors chunk it takes an Impervia p.1
+  bullet ("color options, including Black") instead of the p.2 Color & Finishes section.
+  BM25 ranks the p.2 section as the best-matching Impervia chunk ("frame colors" +
+  "impervia"), and fusing that with the dense ranking lifts it into the top 3.
+* **Reranker (Q4 page).** The reranker is what gets the footnote's own page (p.3) into the
+  top 3 for the page-level metric.
+
+## Tradeoffs and limitations
+
+* **Layout heuristics are tuned on two documents.** The font-size thresholds (footnote ≤ 5.5 pt,
+  heading ≥ 1.25× body) and the 15% column-width rule are generic ideas, but their values
+  were checked on this pair only. A broader document set would need more test documents,
+  not more rules.
+* **Some section labels are imperfect.** On Impervia p.1 the "73x more impact resistant"
+  bullets land under the heading "Revolutionary hardware", the nearest heading above them
+  in that column. Retrieval is fine because the content is right, but the label shown to
+  a user is off.
+* **Graphics carry meaning the text can't capture.** The Defender glass-type matrix uses
+  check-mark images, and colour swatches are images with captions. That information isn't
+  in the index.
+* **No answer generation.** `query.py` returns evidence, as the brief asks. The
+  "not in the documents" behaviour comes from the reranker threshold, not from an LLM.
+* **Sections can't span pages,** which is fine for spec sheets but not for reports.
+* **Hand-written evidence check.** The `EVIDENCE` table in `evaluate.py` is my transcription of
+  the key's Answer column.
+
+## What I'd improve next
+
+1. **More evaluation data before more heuristics.** 8 questions can't separate configurations
+   at k=5. I'd generate ~100 question→chunk pairs (LLM-drafted, human-checked) and track
+   recall@k / MRR in CI, so parser changes are measured rather than eyeballed.
+2. **Answer generation with citations.** Pass the top-k to an LLM with "answer only from
+   these chunks; cite source/page; say if not present". Combine the reranker threshold with
+   the LLM's own abstention for the negative case.
+3. **Query routing and diversity.** For comparison questions ("Defender vs Impervia"), detect
+   the product names and retrieve per product, or apply an MMR/per-source quota so the
+   top-k spans both documents by construction rather than by luck.
+4. **Metadata filters.** Product, chunk type and section are already stored. Filtering on
+   them, e.g. `source = impervia` when the question names Impervia, is cheap precision.
+5. **Vision fallback for graphics.** Pages with large image areas could go through a
+   vision-language model to caption swatches and check-mark matrices.
+6. **Production hardening.**
+   * pgvector with `tsvector` full-text search for the lexical side, so hybrid runs in SQL.
+   * Incremental ingest per file. Today any change re-embeds everything, which is fine at
+     this size.
+   * Model versioning in the table, and a bigger embedding model (bge-base/large, or an
+     API model) once there's an eval to show it pays off.
+
+## Issues found in the provided code
+
+* **`pg_load` crashed with the pgvector version in `requirements.txt`.** `screen.pg_load` did
+  `[float(x) for x in r[3]]`, but pgvector ≥ 0.4 returns a non-iterable `Vector` object.
+  That broke `python screen.py --store postgres` with `pgvector>=0.3` as pinned. I fixed it
+  with a `vector_to_list` helper.
+* **`SUPPORTED_SUFFIXES` was `.md/.txt` only,** while the documents are PDFs. It now includes
+  `.pdf`.
