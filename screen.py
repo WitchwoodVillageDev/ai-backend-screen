@@ -79,14 +79,18 @@ STORE: list[Chunk] = []
 
 # --------------------------------------------------------------------------- #
 # Implemented in rag.py (shared with ingest.py / query.py); thin wrappers here
-# so ``python screen.py`` keeps working as the original entry point.
+# so ``python screen.py`` keeps working as the original entry point. Each one
+# imports rag inside the function because rag imports Chunk from this module;
+# a top-level import would be circular.
 # --------------------------------------------------------------------------- #
-def load_documents(docs_dir: Path) -> list[Document]:
-    """Read every supported file (.pdf/.md/.txt, recursive, sorted) under ``docs_dir``.
 
-    PDFs are parsed layout-aware (columns, tables, footnotes); ``text`` here is
-    a flattened view for inspection. Chunking works from the parsed structure.
-    """
+# Read every supported document (.pdf/.md/.txt, recursive, sorted) for
+# inspection. PDFs are parsed layout-aware (columns, tables, footnotes); the
+# Document text is a flattened view of the resulting chunks, since chunking
+# works from the parsed structure, not from this text.
+#   docs_dir:  the folder of documents. Example: Path("docs")
+# Returns one Document per readable file; unreadable files are skipped with a warning.
+def load_documents(docs_dir: Path) -> list[Document]:
     import rag
 
     docs = []
@@ -94,32 +98,38 @@ def load_documents(docs_dir: Path) -> list[Document]:
         parsed = rag.parse_document(path)
         if parsed is None:
             continue
-        text = "\n\n".join(c["text"] for c in rag.chunk_document(parsed))
+        text = "\n\n".join(chunk["text"] for chunk in rag.chunk_document(parsed))
         docs.append(Document(path=path, text=text))
     return docs
 
 
+# Chunk plain text with the same structure-aware chunker the PDFs use.
+#   text:    the text. Example: "First paragraph.\n\nSecond paragraph."
+#   source:  a name for the text, used as source and title. Example: "notes.md"
+# Returns chunk records: {"text": ..., plus metadata such as page and section}.
 def chunk_text(text: str, source: str) -> list[dict[str, Any]]:
-    """Structure-aware chunking for plain text; PDFs use rag.chunk_document."""
     import rag
 
     return rag.chunk_text(text, source)
 
 
+# Embed texts with the local BAAI/bge-small-en-v1.5 model, batched.
+#   texts:  the texts to embed. Example: ["Grilles are color-matched to the frame."]
+# Returns one unit-length 384-dimensional vector per text, in the same order.
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Local BAAI/bge-small-en-v1.5 embeddings (384-d, normalised), batched."""
     import rag
 
     return rag.embed_texts(texts)
 
 
+# Load, chunk and embed every document into STORE. Safe to call twice: chunk
+# ids are deterministic, and a chunk already in STORE is replaced, never duplicated.
+#   docs_dir:  the folder of documents. Example: Path("docs")
 def ingest(docs_dir: Path) -> None:
-    """Load, chunk and embed all documents into ``STORE``. Idempotent: chunk
-    ids are deterministic and existing ids are replaced, never duplicated."""
     import rag
 
-    fresh = {c.id: c for c in rag.build_chunks(docs_dir)}
-    STORE[:] = [c for c in STORE if c.id not in fresh] + list(fresh.values())
+    fresh = {chunk.id: chunk for chunk in rag.build_chunks(docs_dir)}
+    STORE[:] = [chunk for chunk in STORE if chunk.id not in fresh] + list(fresh.values())
 
 
 # --------------------------------------------------------------------------- #
@@ -216,12 +226,15 @@ def pg_load(url: str = DATABASE_URL) -> list[Chunk]:
                   embedding=vector_to_list(r[3])) for r in rows]
 
 
-def vector_to_list(v: Any) -> list[float]:
-    """pgvector >= 0.4 returns a ``Vector`` object (not iterable) when numpy
-    isn't registered; older versions return a numpy array or list."""
-    if hasattr(v, "to_list"):
-        v = v.to_list()
-    return [float(x) for x in v]
+# Convert an embedding read from Postgres into a plain list of floats.
+# pgvector >= 0.4 returns a Vector object, which isn't iterable, when numpy
+# isn't registered; older versions return a numpy array or a list.
+#   vector:  the value of an embedding column. Example: Vector([0.12, -0.03, ...])
+# Returns the values as floats. Example: [0.12, -0.03, ...]
+def vector_to_list(vector: Any) -> list[float]:
+    if hasattr(vector, "to_list"):
+        vector = vector.to_list()
+    return [float(x) for x in vector]
 
 
 # --------------------------------------------------------------------------- #

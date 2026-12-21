@@ -28,89 +28,176 @@ from screen import DATABASE_URL, DEFAULT_DOCS_DIR, Chunk, vector_to_list
 # calibrated on 9 questions, so treat it as a starting point, not a tuned value.
 NO_ANSWER_THRESHOLD = 0.0
 
+# How many pgvector results the cross-encoder re-scores with --rerank.
+PG_RERANK_CANDIDATES = 20
 
+
+# Find the chunks nearest a question inside Postgres, with pgvector's cosine
+# distance operator (<=>), so the database does the vector search.
+#   question:  the question. Example: "Which Impervia windows use the Easy-Slide Operator?"
+#   k:         how many rows to return. Example: 5
+#   url:       the database connection string.
+#              Example: "postgresql://postgres:postgres@localhost:5432/screen"
+# Returns hits, nearest first, with cosine similarity as their score.
 def pg_dense_search(question: str, k: int, url: str = DATABASE_URL) -> list[rag.Hit]:
-    """Cosine search done inside Postgres with pgvector's <=> operator."""
+    import numpy as np
     import psycopg
     from pgvector.psycopg import register_vector
-    import numpy as np
 
-    q = np.array(rag.embed_texts([question], is_query=True)[0])
+    query = np.array(rag.embed_texts([question], is_query=True)[0])
     with psycopg.connect(url) as conn:
         register_vector(conn)
         rows = conn.execute(
-            "SELECT id, text, metadata, embedding, 1 - (embedding <=> %s) AS sim "
-            "FROM chunks ORDER BY embedding <=> %s LIMIT %s", (q, q, k)).fetchall()
-    return [rag.Hit(Chunk(r[0], r[1], vector_to_list(r[3]), r[2]), r[4], r[4], 0.0)
-            for r in rows]
+            "SELECT id, text, metadata, embedding, 1 - (embedding <=> %s) AS similarity "
+            "FROM chunks ORDER BY embedding <=> %s LIMIT %s", (query, query, k)).fetchall()
+    return [rag.Hit(Chunk(row[0], row[1], vector_to_list(row[3]), row[2]),
+                    row[4], row[4], 0.0)
+            for row in rows]
 
 
-def run(question: str, chunks: list[Chunk] | None, args) -> list[rag.Hit]:
+# Search the pgvector store, optionally reranking its candidates with the
+# cross-encoder (which runs in Python, not in the database).
+#   question:  the question.
+#   k:         how many results to return. Example: 5
+#   rerank:    re-score PG_RERANK_CANDIDATES database results before taking the top k.
+# Returns up to k hits, best first.
+def pg_search(question: str, k: int, rerank: bool) -> list[rag.Hit]:
+    if not rerank:
+        return pg_dense_search(question, k)
+    candidates = pg_dense_search(question, max(k, PG_RERANK_CANDIDATES))
+    return rag.search(question, [hit.chunk for hit in candidates], k=k, mode="dense", rerank=True)
+
+
+# Run one question against the store the user chose.
+#   question:  the question.
+#   chunks:    the local index's chunks, or None when searching Postgres.
+#   args:      the parsed command line (store, k, mode, rerank).
+# Returns up to args.k hits, best first.
+def retrieve(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) -> list[rag.Hit]:
     if args.store == "postgres":
-        hits = pg_dense_search(question, max(args.k, 20) if args.rerank else args.k)
-        if args.rerank:   # rerank the pgvector candidates with the cross-encoder
-            hits = rag.search(question, [h.chunk for h in hits], k=args.k, mode="dense", rerank=True)
-        return hits
+        return pg_search(question, args.k, args.rerank)
     return rag.search(question, chunks, k=args.k, mode=args.mode, rerank=args.rerank)
 
 
+# Decide whether the results look unable to answer the question: the best
+# chunk's cross-encoder score is below NO_ANSWER_THRESHOLD. Without --rerank
+# there is no calibrated score, so this never fires.
+#   hits:  the results, best first.
+# Returns True if the user should be warned.
+def is_low_confidence(hits: list[rag.Hit]) -> bool:
+    return bool(hits) and hits[0].rerank is not None and hits[0].rerank < NO_ANSWER_THRESHOLD
+
+
+# Format a hit's scores for display, so a reader can see why it ranked where it did.
+#   hit:  the result.
+# Returns the score line.
+# Example: "score=4.8016 cos=0.733 bm25=6.23 rerank=4.80"
+def format_scores(hit: rag.Hit) -> str:
+    scores = f"score={hit.score:.4f} cos={hit.dense:.3f} bm25={hit.lexical:.2f}"
+    if hit.rerank is not None:
+        scores += f" rerank={hit.rerank:.2f}"
+    return scores
+
+
+# Print one result: where it comes from, its scores, then its text wrapped to
+# the terminal width. The chunk's first line (its context header) is skipped
+# because the location line already says the same.
+#   rank:   its position in the results, from 1. Example: 1
+#   hit:    the result.
+#   width:  the line width to wrap to. Example: 110
+def print_hit(rank: int, hit: rag.Hit, width: int) -> None:
+    meta = hit.chunk.metadata
+    print(f"\n#{rank}  {meta.get('source')}  page {meta.get('page')}  "
+          f"[{meta.get('chunk_type')}] {meta.get('section') or ''}\n    {format_scores(hit)}")
+    for line in hit.chunk.text.splitlines()[1:]:
+        print(textwrap.fill(line, width, initial_indent="    ", subsequent_indent="      "))
+
+
+# Print a question and its results for a person to read, with a warning first
+# when the documents probably don't contain the answer.
+#   question:  the question.
+#   hits:      the results, best first.
+#   width:     the line width to wrap to. Example: 110
 def print_hits(question: str, hits: list[rag.Hit], width: int) -> None:
     print(f"\nQ: {question}")
-    if hits and hits[0].rerank is not None and hits[0].rerank < NO_ANSWER_THRESHOLD:
+    if is_low_confidence(hits):
         print("  ! Low confidence: no chunk looks like it answers this. The documents "
               "probably don't contain the answer; results below are only loosely related.")
-    for rank, h in enumerate(hits, 1):
-        m = h.chunk.metadata
-        scores = f"score={h.score:.4f} cos={h.dense:.3f} bm25={h.lexical:.2f}"
-        if h.rerank is not None:
-            scores += f" rerank={h.rerank:.2f}"
-        print(f"\n#{rank}  {m.get('source')}  page {m.get('page')}  "
-              f"[{m.get('chunk_type')}] {m.get('section') or ''}\n    {scores}")
-        for line in h.chunk.text.splitlines()[1:]:          # line 0 is the context header
-            print(textwrap.fill(line, width, initial_indent="    ", subsequent_indent="      "))
+    for rank, hit in enumerate(hits, 1):
+        print_hit(rank, hit, width)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Query the document store.")
-    ap.add_argument("question", nargs="*", help="question (omit for interactive mode)")
-    ap.add_argument("-k", type=int, default=5, help="number of chunks to return")
-    ap.add_argument("--mode", choices=["hybrid", "dense"], default="hybrid",
-                    help="hybrid = dense + BM25 fused with RRF (default); dense = cosine only")
-    ap.add_argument("--rerank", action="store_true",
-                    help="rerank top candidates with a local cross-encoder (enables the "
-                         "'not in the documents' warning)")
-    ap.add_argument("--store", choices=["file", "postgres"], default="file")
-    ap.add_argument("--docs", type=Path, default=DEFAULT_DOCS_DIR)
-    ap.add_argument("--index", type=Path, default=DEFAULT_INDEX)
-    ap.add_argument("--json", action="store_true", help="machine-readable output")
-    ap.add_argument("--width", type=int, default=110)
-    args = ap.parse_args()
+# Format a question and its results as JSON, for other programs (--json).
+#   question:  the question.
+#   hits:      the results, best first.
+# Returns the JSON text.
+# Example: {"question": "...", "hits": [{"rank": 1, "id": "...", "source": "...",
+#           "page": 2, "score": 0.0323, "rerank": null, "text": "..."}]}
+def hits_to_json(question: str, hits: list[rag.Hit]) -> str:
+    results = [{"rank": rank, "id": hit.chunk.id, "source": hit.chunk.metadata.get("source"),
+                "page": hit.chunk.metadata.get("page"), "score": hit.score,
+                "rerank": hit.rerank, "text": hit.chunk.text}
+               for rank, hit in enumerate(hits, 1)]
+    return json.dumps({"question": question, "hits": results}, indent=2)
 
-    chunks = None if args.store == "postgres" else ingest(args.docs, args.index)
-    questions = [" ".join(args.question)] if args.question else None
 
-    def answer(q: str) -> None:
-        hits = run(q, chunks, args)
-        if args.json:
-            print(json.dumps({"question": q, "hits": [
-                {"rank": i, "id": h.chunk.id, "source": h.chunk.metadata.get("source"),
-                 "page": h.chunk.metadata.get("page"), "score": h.score, "rerank": h.rerank,
-                 "text": h.chunk.text} for i, h in enumerate(hits, 1)]}, indent=2))
-        else:
-            print_hits(q, hits, args.width)
+# Answer one question: retrieve, then print as text or JSON.
+#   question:  the question.
+#   chunks:    the local index's chunks, or None when searching Postgres.
+#   args:      the parsed command line.
+def answer(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) -> None:
+    hits = retrieve(question, chunks, args)
+    if args.json:
+        print(hits_to_json(question, hits))
+    else:
+        print_hits(question, hits, args.width)
 
-    if questions:
-        for q in questions:
-            answer(q)
-        return
-    while True:                                   # interactive mode
+
+# Prompt for questions until the user ends input (Ctrl-D) or interrupts
+# (Ctrl-C), answering each one. Blank lines are ignored.
+#   chunks:  the local index's chunks, or None when searching Postgres.
+#   args:    the parsed command line.
+def ask_interactively(chunks: list[Chunk] | None, args: argparse.Namespace) -> None:
+    while True:
         try:
-            q = input("\nquestion> ").strip()
+            question = input("\nquestion> ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return
-        if q:
-            answer(q)
+        if question:
+            answer(question, chunks, args)
+
+
+# Read the command line.
+# Returns the parsed arguments: question (words of the question, empty for
+# interactive mode), k (results to return, example: 5), mode ("hybrid" or
+# "dense"), rerank, store ("file" or "postgres"), docs, index, json and width.
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Query the document store.")
+    parser.add_argument("question", nargs="*", help="question (omit for interactive mode)")
+    parser.add_argument("-k", type=int, default=5, help="number of chunks to return")
+    parser.add_argument("--mode", choices=["hybrid", "dense"], default="hybrid",
+                        help="hybrid = dense + BM25 fused with RRF (default); dense = cosine only")
+    parser.add_argument("--rerank", action="store_true",
+                        help="rerank top candidates with a local cross-encoder (enables the "
+                             "'not in the documents' warning)")
+    parser.add_argument("--store", choices=["file", "postgres"], default="file")
+    parser.add_argument("--docs", type=Path, default=DEFAULT_DOCS_DIR)
+    parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--width", type=int, default=110)
+    return parser.parse_args()
+
+
+# Entry point: load the local index (unless searching Postgres), then answer
+# the question on the command line, or prompt for questions if none was given.
+def main() -> None:
+    args = parse_args()
+    chunks = None if args.store == "postgres" else ingest(args.docs, args.index)
+    if args.question:
+        answer(" ".join(args.question), chunks, args)
+    else:
+        ask_interactively(chunks, args)
 
 
 if __name__ == "__main__":
