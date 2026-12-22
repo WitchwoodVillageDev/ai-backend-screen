@@ -10,6 +10,7 @@ python query.py "What is the FL approval number for the Impervia sliding patio d
 python query.py --rerank -k 3 "What does a Defender Series window cost per square foot?"
 python query.py                             # interactive
 python evaluate.py -k 3 -v                  # score against SAMPLE_QUESTIONS.md
+python evaluate.py --key EXTRA_QUESTIONS.md -k 3   # 20 more answerable + 20 unanswerable questions
 ```
 
 pgvector (optional): `docker compose up -d --wait`, then `python ingest.py --store postgres`
@@ -116,8 +117,9 @@ documents this dense. The cost is that broad questions need a larger k.
   chunk together. It's the most precise mode, and it gives a score that can be thresholded:
   if the best chunk scores below 0, `query.py` prints a warning that the documents probably
   don't contain the answer. On the sample set, answerable questions score 4.8–8.3 and the
-  "price per square foot" negative scores −1.4. That threshold comes from 9 questions, so
-  it's a starting point, not a tuned value.
+  "price per square foot" negative scores −1.4. On the larger extra test set the warning
+  proved unreliable: it caught only 12 of 20 unanswerable questions (see
+  [Extra test set](#extra-test-set-extra_questionsmd)).
 
 ## Storage
 
@@ -167,6 +169,48 @@ The strictest view: only 3 results per question.
 * **Reranker (Q4 page).** The reranker is what gets the footnote's own page (p.3) into the
   top 3 for the page-level metric.
 
+## Extra test set (`EXTRA_QUESTIONS.md`)
+
+The sample key has only 8 answerable questions and 1 unanswerable one, too few to trust.
+`EXTRA_QUESTIONS.md` adds 20 answerable questions (every answer checked against the
+chunks) and 20 that the PDFs can't answer (checked to be absent: no prices, warranty
+lengths, R-values, wind speeds, retailers and so on).
+
+**Retrieval generalises.** Answer evidence found intact in one chunk, out of 20:
+
+| config | top 3 | top 5 |
+|---|---|---|
+| naive + dense | 10 | 11 |
+| naive + rerank | 13 | 14 |
+| structured, dense | 18 | 19 |
+| **structured, hybrid** | **20** | **20** |
+| **structured, hybrid + rerank** | **20** | **20** |
+
+The naive baseline mostly fails on table rows and footnotes, the same weaknesses the
+sample set showed. Dense alone misses Q18 (obscure glass styles) at top 3 and Q25 (the
+Satin Nickel restriction in footnote 16) at both depths; hybrid search fixes both.
+
+**The "not in the documents" warning does not.** With the threshold at 0:
+
+| | correct | score range |
+|---|---|---|
+| Answerable (should score ≥ 0) | 20 / 20 | 1.93 to 9.67 |
+| Not answerable (should score < 0) | **12 / 20** | −4.67 to 4.94 |
+
+The ranges overlap, so no threshold separates them perfectly. The misses share a topic
+with a real chunk:
+* "What caulk does Pella recommend for installing Defender windows?" scores 4.94 against
+  the chunk about precise installation with pre-drilled holes.
+* "How much does an Impervia patio door panel weigh?" scores 3.61 against the patio
+  door's spec row of dimensions.
+* "How should Impervia frames be cleaned?" scores 1.58 against the finish that "will never
+  need to be repainted".
+
+The cross-encoder measures whether a chunk is *about* the question, not whether it
+*contains the answer*. A threshold of about 2 would flag 18 of 20 here while keeping every
+answerable question, but that number would be tuned on the test set itself, so I left the
+threshold at 0 rather than overstate it.
+
 ## Tradeoffs and limitations
 
 * **Layout heuristics are tuned on two documents.** The font-size thresholds (footnote ≤ 5.5 pt,
@@ -182,18 +226,26 @@ The strictest view: only 3 results per question.
   in the index.
 * **No answer generation.** `query.py` returns evidence, as the brief asks. The
   "not in the documents" behaviour comes from the reranker threshold, not from an LLM.
+* **The "not in the documents" warning misses on-topic questions.** It caught 12 of 20
+  unanswerable questions in the extra test set. Questions on a topic the documents cover
+  (installation, dimensions, finishes) but asking for a missing fact still score as
+  answerable.
 * **Sections can't span pages,** which is fine for spec sheets but not for reports.
 * **Hand-written evidence check.** The `EVIDENCE` table in `evaluate.py` is my transcription of
-  the key's Answer column.
+  the sample key's Answer column, and the extra set's Evidence column is mine too.
 
 ## What I'd improve next
 
-1. **More evaluation data before more heuristics.** 8 questions can't separate configurations
-   at k=5. I'd generate ~100 question→chunk pairs (LLM-drafted, human-checked) and track
-   recall@k / MRR in CI, so parser changes are measured rather than eyeballed.
-2. **Answer generation with citations.** Pass the top-k to an LLM with "answer only from
-   these chunks; cite source/page; say if not present". Combine the reranker threshold with
-   the LLM's own abstention for the negative case.
+1. **Answer generation with citations, and abstention.** Pass the top-k to an LLM with
+   "answer only from these chunks; cite source/page; say if not present". The extra test
+   set shows this is the most important next step: the reranker threshold can't tell an
+   on-topic question with a missing answer from an answerable one, and an LLM reading the
+   chunks can. Keep the threshold as a cheap first filter.
+2. **More evaluation data before more heuristics.** The two keys now hold 28 answerable and
+   21 unanswerable questions; even 20 more questions don't separate hybrid from
+   hybrid + rerank. I'd grow this to ~100+ question→chunk pairs (LLM-drafted,
+   human-checked), with a separate held-out set for tuning thresholds, and track
+   recall@k / MRR in CI so parser changes are measured rather than eyeballed.
 3. **Query routing and diversity.** For comparison questions ("Defender vs Impervia"), detect
    the product names and retrieve per product, or apply an MMR/per-source quota so the
    top-k spans both documents by construction rather than by luck.
