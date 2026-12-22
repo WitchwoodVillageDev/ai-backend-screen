@@ -150,6 +150,11 @@ hands the retrieved chunks to an LLM that reads them and decides:
 * **Structured output:** the reply must match `{answerable, answer, cited_sources}`, so
   abstention is a field, not a phrase to detect. Citation numbers are mapped back to the
   retrieved chunks, and numbers outside the list are dropped.
+* **Unusable input:** `query.py` rejects blank input and template placeholders such as
+  `<question>` before any search or API call. Search always returns *something*, and in
+  testing the model, given the literal `<question>`, picked a topic from the returned chunks
+  and answered it. The instructions now also tell the model to decline a missing or
+  meaningless question.
 * **Failure handling:** a reply that fails the schema is resent once. A safety-classifier
   decline is retried server-side on Anthropic's recommended fallback model
   (`fallbacks: "default"`). Anything that still isn't a clean answer (refusal, malformed
@@ -178,7 +183,9 @@ the model replied that the sources say only that an optional foam-insulated fram
 are available, with no R-value. No answerable question was wrongly declined.
 
 The extra set is 40 questions I wrote myself, and each key was run once, so these results
-show the approach works on this corpus rather than giving a precise error rate. Reply handling is also covered without
+show the approach works on this corpus rather than giving a precise error rate. They were
+measured before the rule about missing or placeholder questions was added to the model's
+instructions; rerun `--answers` to confirm that change didn't affect them. Reply handling is also covered without
 API calls by `test_answer.py` (answers, abstentions, refusals, retries, bad citation numbers).
 
 ## Storage
@@ -339,3 +346,9 @@ threshold at 0 rather than overstate it.
   with a `vector_to_list` helper.
 * **`SUPPORTED_SUFFIXES` was `.md/.txt` only,** while the documents are PDFs. It now includes
   `.pdf`.
+* **The answer key's Q8 lists three Impervia solid colours; the PDF lists five.**
+  `SAMPLE_QUESTIONS.md` gives Impervia's solid frame colours as White, Brown and Black.
+  Impervia page 2, under "Solid-Color", lists White, Brown, Black, Tan and Morning Sky Gray.
+  The `--answer` reply names all five, which is correct but goes beyond the key. The
+  evaluation's evidence check uses the key's three colours, so it passes either way. I left
+  `SAMPLE_QUESTIONS.md` unchanged.

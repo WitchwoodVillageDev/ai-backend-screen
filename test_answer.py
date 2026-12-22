@@ -1,4 +1,4 @@
-"""Tests for answer.py's handling of model replies.
+"""Tests for answer.py's handling of model replies, and query.py's input check.
 
 These use a stand-in client that returns prepared replies, so they check how
 replies are handled (citations, abstention, refusals, retries) without calling
@@ -174,3 +174,33 @@ def test_query_json_includes_answer():
     assert data["answer"]["answerable"] is True
     assert data["answer"]["citations"][0]["id"] == "doc::001"
     assert json.loads(query.hits_to_json("Q?", hits))["answer"] is None
+
+
+# Blank input and template placeholders are rejected; real questions pass,
+# including short ones and ones with angle brackets inside a sentence.
+def test_question_problem():
+    assert query.question_problem("") is not None
+    assert query.question_problem("   ") is not None
+    assert "placeholder" in query.question_problem("<question>")
+    assert "placeholder" in query.question_problem("  <your question here> ")
+    assert query.question_problem("??? 123") is not None
+    assert query.question_problem("What is the FL # for the patio door?") is None
+    assert query.question_problem("Is U-Factor <0.30 available?") is None
+    assert query.question_problem("Colors?") is None
+
+
+# A rejected question is never searched, so it costs no retrieval or API call.
+def test_rejected_question_is_not_searched(monkeypatch, capsys):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("retrieve should not be called")
+    monkeypatch.setattr(query, "retrieve", fail)
+    args = SimpleNamespace(answer=True, json=False, width=80)
+    assert query.answer("<question>", [], args) is False
+    assert "placeholder" in capsys.readouterr().err
+
+
+# The model is told to decline a missing or placeholder question rather than
+# pick a topic from the sources; the live model's behaviour isn't tested here.
+def test_prompt_covers_missing_questions():
+    assert "placeholder" in answer.SYSTEM_PROMPT
+    assert "Never pick a topic from the sources" in answer.SYSTEM_PROMPT

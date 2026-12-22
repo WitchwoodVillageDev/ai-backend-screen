@@ -57,7 +57,10 @@ and say which part the documents don't cover.
 - A source's "Footnotes:" line belongs to that source and can be cited with it.
 - List the number of every source your answer relies on in cited_sources; list none when \
 answerable is false.
-- Keep the answer to one to three sentences."""
+- Keep the answer to one to three sentences.
+- If the question is missing, empty, a template placeholder (such as "<question>"), or not a \
+question about these products, set answerable to false, list no sources, and ask the user \
+to rephrase. Never pick a topic from the sources to answer instead."""
 
 
 # The structured reply the model must return.

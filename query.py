@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import textwrap
 from pathlib import Path
@@ -35,6 +36,28 @@ NO_ANSWER_THRESHOLD = 0.0
 
 # How many pgvector results the cross-encoder re-scores with --rerank.
 PG_RERANK_CANDIDATES = 20
+
+
+# A template placeholder typed as the question. Example: "<question>" or "<your question here>"
+_PLACEHOLDER = re.compile(r"^\s*<[^<>]*>\s*$")
+
+
+# Check that the input is worth searching for, before any search or API call.
+# Blank input and copied template placeholders ("<question>") are rejected,
+# because retrieval always returns something and the model would then answer
+# about whatever came back.
+#   question:  the text the user entered. Example: "<question>"
+# Returns the reason it isn't a usable question, or None if it is.
+# Example: "it looks like a template placeholder (\"<question>\"); type the actual question."
+def question_problem(question: str) -> str | None:
+    if not question.strip():
+        return "the question is empty."
+    if _PLACEHOLDER.match(question):
+        return (f'it looks like a template placeholder ("{question.strip()}"); '
+                "type the actual question.")
+    if not any(ch.isalpha() for ch in question):
+        return "it contains no words."
+    return None
 
 
 # Find the chunks nearest a question inside Postgres, with pgvector's cosine
@@ -215,12 +238,16 @@ def generate_or_exit(question: str, hits: list[rag.Hit]) -> AnswerResult:
                  "or set ANTHROPIC_API_KEY.")
 
 
-# Answer one question: retrieve, optionally generate a grounded answer, then
-# print as text or JSON.
+# Answer one question: check it, retrieve, optionally generate a grounded
+# answer, then print as text or JSON.
 #   question:  the question.
 #   chunks:    the local index's chunks, or None when searching Postgres.
 #   args:      the parsed command line.
-def answer(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) -> None:
+# Returns False if the question was rejected (nothing searched), True otherwise.
+def answer(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) -> bool:
+    if problem := question_problem(question):
+        print(f"Not searched: {problem}", file=sys.stderr)
+        return False
     hits = retrieve(question, chunks, args)
     result = generate_or_exit(question, hits) if args.answer else None
     if args.json:
@@ -229,6 +256,7 @@ def answer(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) 
         print_answer(result, args.width)
     else:
         print_hits(question, hits, args.width)
+    return True
 
 
 # Prompt for questions until the user ends input (Ctrl-D) or interrupts
@@ -271,13 +299,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-# Entry point: load the local index (unless searching Postgres), then answer
-# the question on the command line, or prompt for questions if none was given.
+# Entry point: check the question on the command line, load the local index
+# (unless searching Postgres), then answer it, or prompt for questions if
+# none was given. Exits with status 1 for an unusable question.
 def main() -> None:
     args = parse_args()
+    question = " ".join(args.question)
+    if args.question and (problem := question_problem(question)):
+        sys.exit(f"Not searched: {problem}")
     chunks = None if args.store == "postgres" else ingest(args.docs, args.index)
     if args.question:
-        answer(" ".join(args.question), chunks, args)
+        answer(question, chunks, args)
     else:
         ask_interactively(chunks, args)
 
