@@ -130,7 +130,8 @@ documents this dense. The cost is that broad questions need a larger k.
   don't contain the answer. On the sample set, answerable questions score 4.8–8.3 and the
   "price per square foot" negative scores −1.4. On the larger extra test set the warning
   proved unreliable: it caught only 12 of 20 unanswerable questions (see
-  [Extra test set](#extra-test-set-extra_questionsmd)).
+  [Extra test set](#extra-test-set-extra_questionsmd)). LLM answer generation fixes that
+  (see [Answer generation](#answer-generation---answer)).
 
 ## Answer generation (`--answer`)
 
@@ -157,12 +158,23 @@ hands the retrieved chunks to an LLM that reads them and decides:
 `python evaluate.py --answers` measures it: answerable questions answered, answers whose
 cited chunks hold the evidence (the answer key's evidence terms), and unanswerable questions declined.
 
-**Not yet measured.** No Anthropic API key could be used in the environment where this was
-built, so the live model hasn't been run against the 49 test questions. What is verified:
-the reply handling (`test_answer.py`: answers, abstentions, refusals, retries, bad citation
-numbers), the request's parameters (the SDK accepts them, and a request sent without valid
-credentials gets back an authentication error), and the error messages for missing or
-rejected credentials.
+**Results on the extra test set** (`python evaluate.py --answers --key EXTRA_QUESTIONS.md`,
+top 5 hybrid + rerank chunks per question):
+
+| | LLM answer generation | Reranker threshold alone |
+|---|---|---|
+| Answerable questions answered | **20 / 20** | 20 / 20 |
+| ...citing a chunk that holds the evidence | **20 / 20** | n/a |
+| Unanswerable questions declined | **20 / 20** | 12 / 20 |
+
+Every one of the eight on-topic questions the threshold let through is declined, with the
+reason stated. For example, for "What is the R-value of the Impervia foam-insulated frame?"
+the model replied that the sources say only that an optional foam-insulated frame and sash
+are available, with no R-value. No answerable question was wrongly declined.
+
+These are 40 questions I wrote myself, from one run, so they show the approach works on
+this corpus rather than giving a precise error rate. Reply handling is also covered without
+API calls by `test_answer.py` (answers, abstentions, refusals, retries, bad citation numbers).
 
 ## Storage
 
@@ -267,10 +279,12 @@ threshold at 0 rather than overstate it.
 * **Graphics carry meaning the text can't capture.** The Defender glass-type matrix uses
   check-mark images, and colour swatches are images with captions. That information isn't
   in the index.
-* **Answer generation is unmeasured.** `query.py` returns evidence by default, as the brief
-  asks; `--answer` adds an LLM-written, cited answer that can abstain, but its accuracy on
-  the test questions hasn't been run yet (no API key in the build environment).
-* **The "not in the documents" warning misses on-topic questions.** It caught 12 of 20
+* **Answer generation costs a model call per question.** `query.py` returns evidence by
+  default, as the brief asks; `--answer` adds a cited answer that declines correctly on the
+  extra test set (20 of 20), at the price of an API call per question (a few cents at Opus 5.6
+  prices, by estimate) and a dependency on the Anthropic API.
+* **The reranker-only "not in the documents" warning misses on-topic questions.** Without
+  `--answer`, it caught 12 of 20
   unanswerable questions in the extra test set. Questions on a topic the documents cover
   (installation, dimensions, finishes) but asking for a missing fact still score as
   answerable.
@@ -280,10 +294,12 @@ threshold at 0 rather than overstate it.
 
 ## What I'd improve next
 
-1. **Measure answer generation.** Run `python evaluate.py --answers` on both keys and record
-   how many unanswerable questions it declines (the threshold alone caught 12 of 20) and
-   whether any answerable question is wrongly declined. Then decide whether to keep the
-   reranker threshold as a cheap first filter in front of the LLM.
+1. **Harder abstention tests.** Answer generation declined all 20 unanswerable questions,
+   but they ask for facts plainly absent. The next test set should include near misses: a
+   figure for the wrong product (a Defender question answered only for Impervia), a value
+   for a style the table doesn't list, and questions whose answer is in a graphic the
+   index can't see. Then decide whether the reranker threshold is still worth keeping as a
+   cheap first filter in front of the LLM.
 2. **More evaluation data before more heuristics.** The two keys now hold 28 answerable and
    21 unanswerable questions; even 20 more questions don't separate hybrid from
    hybrid + rerank. I'd grow this to ~100+ question→chunk pairs (LLM-drafted,
