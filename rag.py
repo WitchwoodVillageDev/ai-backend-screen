@@ -14,6 +14,7 @@ NOTES.md.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import math
 import re
@@ -1009,12 +1010,32 @@ def embed_texts(texts: list[str], is_query: bool = False) -> list[list[float]]:
 # Ingest + persistence
 # --------------------------------------------------------------------------- #
 
-# Hash the documents and pipeline settings, so a saved index is reused only
-# when nothing that shapes it has changed.
+# Libraries whose version changes the chunks or their vectors. A different
+# PyMuPDF, for example, can group text into blocks differently and move a
+# section heading, so their versions are part of the index fingerprint.
+FINGERPRINT_LIBRARIES = ("pymupdf", "pdfplumber", "pdfminer.six", "fastembed")
+
+
+# Report the installed versions of the libraries that shape the index.
+# Returns "name=version" pairs joined by "|"; "missing" for one that isn't installed.
+# Example: "pymupdf=2.2|pdfplumber=0.11.10|pdfminer.six=20260107|fastembed=0.10.0"
+def _library_versions() -> str:
+    versions = []
+    for name in FINGERPRINT_LIBRARIES:
+        try:
+            versions.append(f"{name}={importlib.metadata.version(name)}")
+        except importlib.metadata.PackageNotFoundError:
+            versions.append(f"{name}=missing")
+    return "|".join(versions)
+
+
+# Hash the documents, pipeline settings and library versions, so a saved
+# index is reused only when nothing that shapes it has changed.
 #   paths:  the documents, as list_documents returns them.
 # Returns a 16-hex-digit fingerprint. Example: "1b995c73934b93e9"
 def fingerprint(paths: list[Path]) -> str:
-    digest = hashlib.sha256(f"{INDEX_VERSION}|{EMBED_MODEL}|{MAX_CHUNK_CHARS}".encode())
+    settings = f"{INDEX_VERSION}|{EMBED_MODEL}|{MAX_CHUNK_CHARS}|{_library_versions()}"
+    digest = hashlib.sha256(settings.encode())
     for path in paths:
         digest.update(path.name.encode())
         digest.update(hashlib.sha256(path.read_bytes()).digest())

@@ -3,9 +3,12 @@ psycopg[binary]>=3.1
 pgvector>=0.3
 
 # Solution dependencies
-pymupdf>=1.24        # text blocks with positions, font sizes, superscript flags
-pdfplumber>=0.11     # table cell extraction
-fastembed>=0.4       # local ONNX embeddings + cross-encoder (no torch, no API key)
+# Pinned: these decide the chunks. Other versions can group PDF text into blocks
+# differently and change section names or reading order (see NOTES.md, Storage).
+pymupdf==2.2         # text blocks with positions, font sizes, superscript flags
+pdfplumber==0.11.10  # table cell extraction
+pdfminer.six==20260107  # pdfplumber's PDF reader
+fastembed==0.10.0    # local ONNX embeddings + cross-encoder (no torch, no API key)
 numpy
 anthropic>=2.25      # optional: grounded answers with Claude (query.py --answer)
 pydantic>=2          # structured output schema for those answers

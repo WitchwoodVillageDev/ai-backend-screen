@@ -185,9 +185,16 @@ API calls by `test_answer.py` (answers, abstentions, refusals, retries, bad cita
 
 The default store is in memory plus a JSON file (`.index/index.json`) holding the text,
 metadata and vectors. The file carries a fingerprint: a hash of the document bytes, the
-model, the chunk size and `INDEX_VERSION`. `query.py` reuses the index when the fingerprint
+model, the chunk size, `INDEX_VERSION` and the installed versions of PyMuPDF, pdfplumber,
+pdfminer.six and fastembed. `query.py` reuses the index when the fingerprint
 matches and otherwise re-ingests in-process. Separate processes share the work, and the
-index can't silently go stale. For 69 vectors, brute-force cosine search in Python takes
+index can't silently go stale.
+
+Those library versions are pinned in `requirements.txt`. An unpinned PyMuPDF on another
+machine grouped Impervia page 2's text into blocks differently: the "Delivering unmatched
+strength…" heading wasn't recognised, so that chunk lost its section name, and the
+"73x / 7.8x / 19x" callouts came out in a different order. The words were the same and the
+evaluation results didn't change, but chunk ids and `CHUNKS.txt` did. For 69 vectors, brute-force cosine search in Python takes
 microseconds. A database would be overkill for this corpus, but the code path exists:
 
 `--store postgres` upserts into pgvector, deletes rows whose ids no longer exist (stale
