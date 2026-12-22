@@ -78,10 +78,10 @@ STORE: list[Chunk] = []
 
 
 # --------------------------------------------------------------------------- #
-# Implemented in rag.py (shared with ingest.py / query.py); thin wrappers here
-# so ``python screen.py`` keeps working as the original entry point. Each one
-# imports rag inside the function because rag imports Chunk from this module;
-# a top-level import would be circular.
+# Implemented in rag.py and ingest.py (shared with query.py / evaluate.py);
+# thin wrappers here so ``python screen.py`` keeps working as the original
+# entry point. Each one imports rag or ingest inside the function because
+# those modules import from this one; a top-level import would be circular.
 # --------------------------------------------------------------------------- #
 
 # Read every supported document (.pdf/.md/.txt, recursive, sorted) for
@@ -122,13 +122,17 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     return rag.embed_texts(texts)
 
 
-# Load, chunk and embed every document into STORE. Safe to call twice: chunk
-# ids are deterministic, and a chunk already in STORE is replaced, never duplicated.
+# Load every document's chunks into STORE, through ingest.py's ingest(): the
+# saved index (.index/index.json) is reused when it is current, and rebuilt and
+# saved when the documents, settings or library versions have changed. So
+# screen.py, query.py and evaluate.py all share one index. Safe to call twice:
+# chunk ids are deterministic, and a chunk already in STORE is replaced, never
+# duplicated.
 #   docs_dir:  the folder of documents. Example: Path("docs")
 def ingest(docs_dir: Path) -> None:
-    import rag
+    from ingest import ingest as load_or_build_index
 
-    fresh = {chunk.id: chunk for chunk in rag.build_chunks(docs_dir)}
+    fresh = {chunk.id: chunk for chunk in load_or_build_index(docs_dir)}
     STORE[:] = [chunk for chunk in STORE if chunk.id not in fresh] + list(fresh.values())
 
 
