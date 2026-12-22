@@ -158,22 +158,27 @@ hands the retrieved chunks to an LLM that reads them and decides:
 `python evaluate.py --answers` measures it: answerable questions answered, answers whose
 cited chunks hold the evidence (the answer key's evidence terms), and unanswerable questions declined.
 
-**Results on the extra test set** (`python evaluate.py --answers --key EXTRA_QUESTIONS.md`,
-top 5 hybrid + rerank chunks per question):
+**Results** (`python evaluate.py --answers [--key EXTRA_QUESTIONS.md]`, top 5 hybrid +
+rerank chunks per question):
 
-| | LLM answer generation | Reranker threshold alone |
-|---|---|---|
-| Answerable questions answered | **20 / 20** | 20 / 20 |
-| ...citing a chunk that holds the evidence | **20 / 20** | n/a |
-| Unanswerable questions declined | **20 / 20** | 12 / 20 |
+| | Sample key | Extra test set | Both | Reranker threshold alone (both) |
+|---|---|---|---|---|
+| Answerable questions answered | 8 / 8 | 20 / 20 | **28 / 28** | 28 / 28 |
+| ...citing a chunk that holds the evidence | 8 / 8 | 20 / 20 | **28 / 28** | n/a |
+| Unanswerable questions declined | 1 / 1 | 20 / 20 | **21 / 21** | 13 / 21 |
+
+On the sample key's harder cases, Q3's answer quotes the screen warning from footnote 4,
+and Q4 (the 73x figure and its test method) and Q8 (both products' colours) cite chunks
+holding all the evidence, from both documents for Q8. The evidence check reads citations,
+not answer text, so whether every answer states every fact still needs a human read.
 
 Every one of the eight on-topic questions the threshold let through is declined, with the
 reason stated. For example, for "What is the R-value of the Impervia foam-insulated frame?"
 the model replied that the sources say only that an optional foam-insulated frame and sash
 are available, with no R-value. No answerable question was wrongly declined.
 
-These are 40 questions I wrote myself, from one run, so they show the approach works on
-this corpus rather than giving a precise error rate. Reply handling is also covered without
+The extra set is 40 questions I wrote myself, and each key was run once, so these results
+show the approach works on this corpus rather than giving a precise error rate. Reply handling is also covered without
 API calls by `test_answer.py` (answers, abstentions, refusals, retries, bad citation numbers).
 
 ## Storage
