@@ -182,10 +182,10 @@ reason stated. For example, for "What is the R-value of the Impervia foam-insula
 the model replied that the sources say only that an optional foam-insulated frame and sash
 are available, with no R-value. No answerable question was wrongly declined.
 
-The extra set is 40 questions I wrote myself, and each key was run once, so these results
-show the approach works on this corpus rather than giving a precise error rate. They were
-measured before the rule about missing or placeholder questions was added to the model's
-instructions; rerun `--answers` to confirm that change didn't affect them. Reply handling is also covered without
+The extra set is 40 questions I wrote myself, and each key was run twice, so these results
+show the approach works on this corpus rather than giving a precise error rate. Both keys
+were run again after the rule about missing or placeholder questions was added to the
+model's instructions, with the same results. Reply handling is also covered without
 API calls by `test_answer.py` (answers, abstentions, refusals, retries, bad citation numbers).
 
 ## Storage
