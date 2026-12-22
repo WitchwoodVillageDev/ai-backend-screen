@@ -3,6 +3,7 @@
 
     python evaluate.py              # compare all configurations at k=5
     python evaluate.py -k 3 -v      # verbose: show where each expected page ranked
+    python evaluate.py --key EXTRA_QUESTIONS.md -k 3   # score another answer key
 
 For each question the key lists expected (source, page) targets, e.g. Q4 =
 impervia p1 *and* p3, Q8 = defender p2 *and* impervia p2.
@@ -39,7 +40,8 @@ ALIASES = {"defender": "defender-series-vinyl-windows-spec-sheet.pdf",
            "impervia": "impervia-spec-sheet-pros.pdf"}
 
 # Evidence needed to actually answer each question, transcribed from the
-# "Answer" column of SAMPLE_QUESTIONS.md. Each group is (source alias, terms):
+# "Answer" column of SAMPLE_QUESTIONS.md. Used for answer keys that have no
+# Evidence column of their own (EXTRA_QUESTIONS.md has one). Each group is (source alias, terms):
 # all terms must appear together in ONE retrieved chunk from that source. This
 # is stricter than the page check: it fails if a table row is split from its
 # style name, or a footnote lands in a chunk without its claim.
@@ -65,11 +67,15 @@ EVIDENCE: dict[int, list[tuple[str, list[str]]]] = {
 #   targets:  the (source file, page) pairs a good retrieval must surface.
 #             Example: {("impervia-spec-sheet-pros.pdf", 1),
 #                       ("impervia-spec-sheet-pros.pdf", 3)}
+#   evidence: (source alias, terms) groups; each group's terms must all
+#             appear in one retrieved chunk from that source.
+#             Example: [("impervia", ["astm d256", "10 samples"])]
 @dataclass
 class Question:
     id: int
     text: str
     targets: set[tuple[str, int]]
+    evidence: list[tuple[str, list[str]]]
 
 
 # One retrieval setup to compare against the others.
@@ -113,13 +119,12 @@ def normalise_text(text: str) -> str:
 
 # Check whether the retrieved chunks contain the evidence for a question,
 # i.e. whether an LLM given these chunks could actually answer it.
-#   question_id:  the question's number in the key, used to look up EVIDENCE.
-#                 Example: 2
-#   hits:         the chunks retrieved for that question, best first.
-# Returns True if every evidence group in EVIDENCE[question_id] is fully
-# present in at least one hit from the right source.
-def evidence_found(question_id: int, hits: list[rag.Hit]) -> bool:
-    for alias, terms in EVIDENCE.get(question_id, []):
+#   question:  the question, with its evidence groups.
+#   hits:      the chunks retrieved for that question, best first.
+# Returns True if every evidence group is fully present in at least one hit
+# from the right source.
+def evidence_found(question: Question, hits: list[rag.Hit]) -> bool:
+    for alias, terms in question.evidence:
         group_found = any(
             hit.chunk.metadata["source"] == ALIASES[alias]
             and all(term in normalise_text(hit.chunk.text) for term in terms)
@@ -138,19 +143,39 @@ def table_cells(line: str) -> list[str]:
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
+# Read an Evidence cell from an answer key into evidence groups.
+#   cell:  groups separated by " ; ", each "source: term, term".
+#          Example: "defender: single-hung, 17235, 17792 ; impervia: 39352"
+# Returns (source alias, lower-case terms) groups.
+# Example: [("defender", ["single-hung", "17235", "17792"]), ("impervia", ["39352"])]
+def parse_evidence(cell: str) -> list[tuple[str, list[str]]]:
+    groups = []
+    for group in cell.split(" ; "):
+        alias, _, terms = group.partition(":")
+        groups.append((alias.strip(), [term.strip().lower() for term in terms.split(",")]))
+    return groups
+
+
 # Turn the cells of an answer-key row into a Question, or None if the row
 # isn't a numbered question (headers, separators, prose).
 #   cells:  output of table_cells.
 #           Example: ["8", "Compare the solid frame colors ...", "defender + impervia",
 #                     "2 (both)", "Defender: White, Bronze. ..."]
 # Returns the Question. For the example, targets are defender p2 and impervia p2.
+# Evidence comes from a sixth (Evidence) column when the key has one,
+# otherwise from EVIDENCE.
 def parse_question_row(cells: list[str]) -> Question | None:
     if len(cells) < 5 or not cells[0].isdigit():
         return None
     sources = [ALIASES[alias.strip()] for alias in cells[2].split("+")]
     pages = [int(page) for page in re.findall(r"\d+", cells[3])]
     targets = {(source, page) for source in sources for page in pages}
-    return Question(id=int(cells[0]), text=cells[1], targets=targets)
+    question_id = int(cells[0])
+    if len(cells) >= 6 and cells[5]:
+        evidence = parse_evidence(cells[5])
+    else:
+        evidence = EVIDENCE.get(question_id, [])
+    return Question(id=question_id, text=cells[1], targets=targets, evidence=evidence)
 
 
 # Recognise a row of the "Negative case" table: a question the documents
@@ -219,12 +244,15 @@ def naive_chunks(docs_dir: Path, size: int = 800, overlap: int = 100) -> list[Ch
 
 
 # Read the command line.
-# Returns the parsed arguments: k (results per question, example: 3) and
-# verbose (print the rank of every expected page).
+# Returns the parsed arguments: k (results per question, example: 3),
+# verbose (print the rank of every expected page) and key (the answer key
+# to score, example: Path("EXTRA_QUESTIONS.md")).
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("-k", type=int, default=5)
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--key", type=Path, default=KEY,
+                        help="answer key to score (default: SAMPLE_QUESTIONS.md)")
     return parser.parse_args()
 
 
@@ -255,7 +283,7 @@ def score_question(question: Question, hits: list[rag.Hit]) -> QuestionScore:
     return QuestionScore(all_targets=found == question.targets,
                          any_target=bool(found),
                          reciprocal_rank=1 / first_rank if first_rank else 0.0,
-                         has_evidence=evidence_found(question.id, hits),
+                         has_evidence=evidence_found(question, hits),
                          target_ranks=ranks)
 
 
@@ -325,11 +353,31 @@ def print_rank_details(questions: list[Question], scores: list[QuestionScore]) -
 def print_confidence_check(chunks: list[Chunk], questions: list[Question],
                            negatives: list[str]) -> None:
     print(f"\nConfidence check (top cross-encoder score; < {NO_ANSWER_THRESHOLD} => 'not in docs'):")
+    answerable_scores, negative_scores = [], []
     for text in [question.text for question in questions] + negatives:
         top = rag.search(text, chunks, k=1, rerank=True)[0]
         verdict = "NO ANSWER" if top.rerank < NO_ANSWER_THRESHOLD else "answerable"
         tag = "NEG " if text in negatives else "    "
         print(f"  {tag}{top.rerank:7.2f}  {verdict:<10}  {text[:75]}")
+        (negative_scores if text in negatives else answerable_scores).append(top.rerank)
+    print_confidence_summary(answerable_scores, negative_scores)
+
+
+# Summarise the confidence check: how often the threshold gets each kind of
+# question right, and the score ranges, which show how much room the
+# threshold has.
+#   answerable_scores:  top rerank score of each answerable question. Example: [5.04, 7.83]
+#   negative_scores:    top rerank score of each unanswerable question. Example: [-1.37]
+# Example output:
+#   "Answerable scored >= 0.0: 20/20 (range 1.20 to 8.10)"
+#   "Not answerable scored < 0.0: 17/20 (range -9.80 to 2.30)"
+def print_confidence_summary(answerable_scores: list[float], negative_scores: list[float]) -> None:
+    passed = sum(score >= NO_ANSWER_THRESHOLD for score in answerable_scores)
+    flagged = sum(score < NO_ANSWER_THRESHOLD for score in negative_scores)
+    print(f"\n  Answerable scored >= {NO_ANSWER_THRESHOLD}: {passed}/{len(answerable_scores)} "
+          f"(range {min(answerable_scores):.2f} to {max(answerable_scores):.2f})")
+    print(f"  Not answerable scored < {NO_ANSWER_THRESHOLD}: {flagged}/{len(negative_scores)} "
+          f"(range {min(negative_scores):.2f} to {max(negative_scores):.2f})")
 
 
 # Entry point: load the index, the answer key and the baseline, score every
@@ -337,7 +385,7 @@ def print_confidence_check(chunks: list[Chunk], questions: list[Question],
 def main() -> None:
     args = parse_args()
     structured = ingest(DEFAULT_DOCS_DIR, DEFAULT_INDEX)
-    questions, negatives = load_key()
+    questions, negatives = load_key(args.key)
     baseline = naive_chunks(DEFAULT_DOCS_DIR)
 
     print_table_header(len(structured), len(baseline), len(questions), args.k)
