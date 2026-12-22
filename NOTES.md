@@ -5,6 +5,7 @@
 ```bash
 pip install -r requirements.txt
 python ingest.py --show                     # parse, chunk, embed -> .index/index.json, print the store
+python ingest.py --dump CHUNKS.txt          # write every chunk's full text (committed as CHUNKS.txt)
 python query.py "What is the FL approval number for the Impervia sliding patio door?"
 python query.py --rerank -k 3 "What does a Defender Series window cost per square foot?"
 python query.py                             # interactive
