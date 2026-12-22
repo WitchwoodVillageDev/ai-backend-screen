@@ -11,6 +11,15 @@ python query.py --rerank -k 3 "What does a Defender Series window cost per squar
 python query.py                             # interactive
 python evaluate.py -k 3 -v                  # score against SAMPLE_QUESTIONS.md
 python evaluate.py --key EXTRA_QUESTIONS.md -k 3   # 20 more answerable + 20 unanswerable questions
+python -m pytest test_answer.py -q          # answer handling, no API calls
+```
+
+Grounded answers with Claude (optional; needs Anthropic API credentials):
+
+```bash
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+python query.py --answer --rerank "What is the FL approval number for the Impervia sliding patio door?"
+python evaluate.py --answers --key EXTRA_QUESTIONS.md   # one API call per question (40)
 ```
 
 pgvector (optional): `docker compose up -d --wait`, then `python ingest.py --store postgres`
@@ -27,8 +36,10 @@ Ingest takes about 11 s, mostly model load. A query takes about 1 s.
 |---|---|
 | `rag.py` | Pipeline: layout-aware PDF parsing, chunking, embedding, index persistence, hybrid search, rerank |
 | `ingest.py` | CLI: build or refresh the index (file, optionally also pgvector) |
-| `query.py` | CLI: top-k chunks with source, page, section and scores; low-confidence warning |
-| `evaluate.py` | Scores retrieval against the answer key, compared with a naive baseline |
+| `query.py` | CLI: top-k chunks with source, page, section and scores; low-confidence warning; `--answer` |
+| `answer.py` | Grounded answer generation with Claude: cited answer, or abstain |
+| `evaluate.py` | Scores retrieval against an answer key, compared with a naive baseline; `--answers` scores generated answers |
+| `test_answer.py` | Tests for answer handling, using a stand-in client (no API calls) |
 
 ## What the documents look like (and why that drives everything)
 
@@ -120,6 +131,38 @@ documents this dense. The cost is that broad questions need a larger k.
   "price per square foot" negative scores −1.4. On the larger extra test set the warning
   proved unreliable: it caught only 12 of 20 unanswerable questions (see
   [Extra test set](#extra-test-set-extra_questionsmd)).
+
+## Answer generation (`--answer`)
+
+The cross-encoder threshold can't tell an on-topic question with a missing answer from an
+answerable one (see [Extra test set](#extra-test-set-extra_questionsmd)), so `answer.py`
+hands the retrieved chunks to an LLM that reads them and decides:
+
+* **Model:** Claude Opus 5.6 (`claude-opus-5-6`) at effort `medium`. It requires 30-day data
+  retention; an organization on zero data retention should set `ANSWER_MODEL` to
+  `claude-opus-5-5`.
+* **Input:** the top-k chunks as numbered `<source>` blocks, each tagged with its document,
+  file, page and section, then the question.
+* **Instructions:** use only facts in the sources; quote figures exactly; if the sources
+  don't contain the answer, say so and name what's missing rather than answer from general
+  knowledge; answer the covered part of a partly covered question and say what isn't covered.
+* **Structured output:** the reply must match `{answerable, answer, cited_sources}`, so
+  abstention is a field, not a phrase to detect. Citation numbers are mapped back to the
+  retrieved chunks, and numbers outside the list are dropped.
+* **Failure handling:** a reply that fails the schema is resent once. A safety-classifier
+  decline is retried server-side on Anthropic's recommended fallback model
+  (`fallbacks: "default"`). Anything that still isn't a clean answer (refusal, malformed
+  reply, `max_tokens`) is reported as no answer, never shown as one.
+
+`python evaluate.py --answers` measures it: answerable questions answered, answers whose
+cited chunks hold the evidence (the answer key's evidence terms), and unanswerable questions declined.
+
+**Not yet measured.** No Anthropic API key could be used in the environment where this was
+built, so the live model hasn't been run against the 49 test questions. What is verified:
+the reply handling (`test_answer.py`: answers, abstentions, refusals, retries, bad citation
+numbers), the request's parameters (the SDK accepts them, and a request sent without valid
+credentials gets back an authentication error), and the error messages for missing or
+rejected credentials.
 
 ## Storage
 
@@ -224,8 +267,9 @@ threshold at 0 rather than overstate it.
 * **Graphics carry meaning the text can't capture.** The Defender glass-type matrix uses
   check-mark images, and colour swatches are images with captions. That information isn't
   in the index.
-* **No answer generation.** `query.py` returns evidence, as the brief asks. The
-  "not in the documents" behaviour comes from the reranker threshold, not from an LLM.
+* **Answer generation is unmeasured.** `query.py` returns evidence by default, as the brief
+  asks; `--answer` adds an LLM-written, cited answer that can abstain, but its accuracy on
+  the test questions hasn't been run yet (no API key in the build environment).
 * **The "not in the documents" warning misses on-topic questions.** It caught 12 of 20
   unanswerable questions in the extra test set. Questions on a topic the documents cover
   (installation, dimensions, finishes) but asking for a missing fact still score as
@@ -236,11 +280,10 @@ threshold at 0 rather than overstate it.
 
 ## What I'd improve next
 
-1. **Answer generation with citations, and abstention.** Pass the top-k to an LLM with
-   "answer only from these chunks; cite source/page; say if not present". The extra test
-   set shows this is the most important next step: the reranker threshold can't tell an
-   on-topic question with a missing answer from an answerable one, and an LLM reading the
-   chunks can. Keep the threshold as a cheap first filter.
+1. **Measure answer generation.** Run `python evaluate.py --answers` on both keys and record
+   how many unanswerable questions it declines (the threshold alone caught 12 of 20) and
+   whether any answerable question is wrongly declined. Then decide whether to keep the
+   reranker threshold as a cheap first filter in front of the LLM.
 2. **More evaluation data before more heuristics.** The two keys now hold 28 answerable and
    21 unanswerable questions; even 20 more questions don't separate hybrid from
    hybrid + rerank. I'd grow this to ~100+ question→chunk pairs (LLM-drafted,

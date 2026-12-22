@@ -4,6 +4,8 @@
     python evaluate.py              # compare all configurations at k=5
     python evaluate.py -k 3 -v      # verbose: show where each expected page ranked
     python evaluate.py --key EXTRA_QUESTIONS.md -k 3   # score another answer key
+    python evaluate.py --answers --key EXTRA_QUESTIONS.md   # score generated answers
+                                    # (calls the Claude API once per question)
 
 For each question the key lists expected (source, page) targets, e.g. Q4 =
 impervia p1 *and* p3, Q8 = defender p2 *and* impervia p2.
@@ -26,7 +28,8 @@ import pdfplumber
 
 import rag
 from ingest import DEFAULT_INDEX, ingest
-from query import NO_ANSWER_THRESHOLD
+from answer import AnswerResult
+from query import NO_ANSWER_THRESHOLD, generate_or_exit
 from screen import DEFAULT_DOCS_DIR, Chunk
 
 # The answer key this script scores against.
@@ -245,14 +248,17 @@ def naive_chunks(docs_dir: Path, size: int = 800, overlap: int = 100) -> list[Ch
 
 # Read the command line.
 # Returns the parsed arguments: k (results per question, example: 3),
-# verbose (print the rank of every expected page) and key (the answer key
-# to score, example: Path("EXTRA_QUESTIONS.md")).
+# verbose (print the rank of every expected page), key (the answer key
+# to score, example: Path("EXTRA_QUESTIONS.md")) and answers (score generated
+# answers instead of retrieval).
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("-k", type=int, default=5)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--key", type=Path, default=KEY,
                         help="answer key to score (default: SAMPLE_QUESTIONS.md)")
+    parser.add_argument("--answers", action="store_true",
+                        help="score answers generated with Claude (one API call per question)")
     return parser.parse_args()
 
 
@@ -380,10 +386,66 @@ def print_confidence_summary(answerable_scores: list[float], negative_scores: li
           f"(range {min(negative_scores):.2f} to {max(negative_scores):.2f})")
 
 
+# Generate an answer for one question from its top-k reranked chunks, the
+# retrieval setup that scores best.
+#   text:    the question. Example: "What is the R-value of the Impervia foam-insulated frame?"
+#   chunks:  the structured index.
+#   k:       chunks to give the model. Example: 5
+# Returns the AnswerResult.
+def answer_question(text: str, chunks: list[Chunk], k: int) -> AnswerResult:
+    hits = rag.search(text, chunks, k=k, mode="hybrid", rerank=True)
+    return generate_or_exit(text, hits)
+
+
+# Print one generated answer's outcome on a line: whether it answered,
+# whether an answerable question's citations hold the evidence, and the
+# start of the answer text.
+#   tag:      "ANS" for an answerable question, "NEG" for an unanswerable one.
+#   result:   the generated answer.
+#   cites_evidence:  for answerable questions, whether a cited chunk holds the
+#                    evidence; None for unanswerable ones.
+# Example output: "  ANS  answered   evidence ✓  Q: What colors are ... -> White, Slate Gray ..."
+def print_answer_line(tag: str, result: AnswerResult, cites_evidence: bool | None) -> None:
+    verdict = "answered " if result.answerable else "abstained"
+    evidence = "" if cites_evidence is None else f"evidence {'✓' if cites_evidence else '✗'}"
+    print(f"  {tag}  {verdict}  {evidence:<10}  Q: {result.question[:60]} -> {result.answer[:70]}")
+
+
+# Score generated answers: answerable questions should be answered with
+# citations that hold the evidence, unanswerable ones should be declined.
+# This calls the Claude API once per question.
+#   chunks:     the structured index.
+#   questions:  the answerable questions.
+#   negatives:  question texts the documents can't answer.
+#   k:          chunks given to the model per question. Example: 5
+def print_answer_check(chunks: list[Chunk], questions: list[Question], negatives: list[str],
+                       k: int) -> None:
+    print(f"Generated answers (hybrid + rerank, top {k} chunks per question):")
+    answered = cited = abstained = 0
+    for question in questions:
+        result = answer_question(question.text, chunks, k)
+        has_evidence = result.answerable and evidence_found(question, result.citations)
+        answered += result.answerable
+        cited += has_evidence
+        print_answer_line("ANS", result, has_evidence)
+    for text in negatives:
+        result = answer_question(text, chunks, k)
+        abstained += not result.answerable
+        print_answer_line("NEG", result, None)
+    print(f"\n  Answerable questions answered: {answered}/{len(questions)}")
+    print(f"  ...with a cited chunk holding the evidence: {cited}/{len(questions)}")
+    print(f"  Unanswerable questions declined: {abstained}/{len(negatives)}")
+
+
 # Entry point: load the index, the answer key and the baseline, score every
-# configuration, then check the "not in the documents" signal.
+# configuration, then check the "not in the documents" signal. With
+# --answers, score generated answers instead.
 def main() -> None:
     args = parse_args()
+    if args.answers:
+        questions, negatives = load_key(args.key)
+        print_answer_check(ingest(DEFAULT_DOCS_DIR, DEFAULT_INDEX), questions, negatives, args.k)
+        return
     structured = ingest(DEFAULT_DOCS_DIR, DEFAULT_INDEX)
     questions, negatives = load_key(args.key)
     baseline = naive_chunks(DEFAULT_DOCS_DIR)

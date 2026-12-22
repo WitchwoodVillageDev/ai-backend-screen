@@ -7,3 +7,6 @@ pymupdf>=1.24        # text blocks with positions, font sizes, superscript flags
 pdfplumber>=0.11     # table cell extraction
 fastembed>=0.4       # local ONNX embeddings + cross-encoder (no torch, no API key)
 numpy
+anthropic>=2.25      # optional: grounded answers with Claude (query.py --answer)
+pydantic>=2          # structured output schema for those answers
+pytest               # test_answer.py

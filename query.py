@@ -5,6 +5,7 @@
     python query.py -k 8 --rerank "Compare the solid frame colors"
     python query.py                       # interactive prompt
     python query.py --store postgres "..."   # search pgvector instead of the local index
+    python query.py --answer --rerank "..."  # write a cited answer with Claude, or abstain
 
 If the local index is missing or stale (documents changed), it is rebuilt
 in-process first, so this works without running ingest.py.
@@ -14,10 +15,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import textwrap
 from pathlib import Path
 
+import anthropic
+
 import rag
+from answer import AnswerResult, generate_answer
 from ingest import DEFAULT_INDEX, ingest
 from screen import DATABASE_URL, DEFAULT_DOCS_DIR, Chunk, vector_to_list
 
@@ -127,28 +132,101 @@ def print_hits(question: str, hits: list[rag.Hit], width: int) -> None:
         print_hit(rank, hit, width)
 
 
-# Format a question and its results as JSON, for other programs (--json).
+# Describe where a cited chunk comes from, for the answer's source list.
+#   hit:  the cited chunk.
+# Returns one line. Example: "impervia-spec-sheet-pros.pdf, page 2 (Product Specifications)"
+def citation_line(hit: rag.Hit) -> str:
+    meta = hit.chunk.metadata
+    section = f" ({meta['section']})" if meta.get("section") else ""
+    return f"{meta.get('source')}, page {meta.get('page')}{section}"
+
+
+# Print a generated answer and the sources it cites, or, when the model
+# abstained, what the documents don't cover.
+#   result:  the generated answer.
+#   width:   the line width to wrap to. Example: 110
+def print_answer(result: AnswerResult, width: int) -> None:
+    print(f"\nQ: {result.question}")
+    label = "Answer: " if result.answerable else "Not in the documents: "
+    print(textwrap.fill(label + result.answer, width, subsequent_indent="  "))
+    if result.citations:
+        print("Sources:")
+        for number, hit in enumerate(result.citations, 1):
+            print(f"  [{number}] {citation_line(hit)}")
+
+
+# Convert a generated answer into a JSON-ready dict.
+#   result:  the generated answer, or None when no answer was requested.
+# Returns the dict, or None.
+# Example: {"answerable": true, "answer": "39352 ...", "stop_reason": "end_turn",
+#           "model": "claude-opus-5-6", "citations": [{"id": "...", "source": "...", "page": 2}]}
+def answer_to_dict(result: AnswerResult | None) -> dict | None:
+    if result is None:
+        return None
+    citations = [{"id": hit.chunk.id, "source": hit.chunk.metadata.get("source"),
+                  "page": hit.chunk.metadata.get("page")} for hit in result.citations]
+    return {"answerable": result.answerable, "answer": result.answer,
+            "stop_reason": result.stop_reason, "model": result.model, "citations": citations}
+
+
+# Format a question, its results and any generated answer as JSON, for other
+# programs (--json).
 #   question:  the question.
 #   hits:      the results, best first.
+#   result:    the generated answer, or None without --answer.
 # Returns the JSON text.
-# Example: {"question": "...", "hits": [{"rank": 1, "id": "...", "source": "...",
-#           "page": 2, "score": 0.0323, "rerank": null, "text": "..."}]}
-def hits_to_json(question: str, hits: list[rag.Hit]) -> str:
+# Example: {"question": "...", "answer": null, "hits": [{"rank": 1, "id": "...",
+#           "source": "...", "page": 2, "score": 0.0323, "rerank": null, "text": "..."}]}
+def hits_to_json(question: str, hits: list[rag.Hit], result: AnswerResult | None = None) -> str:
     results = [{"rank": rank, "id": hit.chunk.id, "source": hit.chunk.metadata.get("source"),
                 "page": hit.chunk.metadata.get("page"), "score": hit.score,
                 "rerank": hit.rerank, "text": hit.chunk.text}
                for rank, hit in enumerate(hits, 1)]
-    return json.dumps({"question": question, "hits": results}, indent=2)
+    return json.dumps({"question": question, "answer": answer_to_dict(result), "hits": results},
+                      indent=2)
 
 
-# Answer one question: retrieve, then print as text or JSON.
+# Generate an answer, turning API failures into a short message and exit
+# instead of a traceback. Most specific failures first.
+#   question:  the question.
+#   hits:      the retrieved chunks, best first.
+# Returns the AnswerResult; exits with status 1 on an API failure.
+def generate_or_exit(question: str, hits: list[rag.Hit]) -> AnswerResult:
+    try:
+        return generate_answer(question, hits)
+    except anthropic.AuthenticationError:
+        sys.exit("Anthropic API rejected the credentials. Run `ant auth login`, "
+                 "or set ANTHROPIC_API_KEY to a valid key.")
+    except anthropic.RateLimitError:
+        sys.exit("Anthropic API rate limit reached, even after retries. Try again shortly.")
+    except anthropic.APIStatusError as error:
+        sys.exit(f"Anthropic API error {error.status_code}: {error.message}")
+    except anthropic.APIConnectionError:
+        sys.exit("Couldn't reach the Anthropic API. Check the network connection.")
+    except anthropic.AnthropicError as error:
+        sys.exit(f"Couldn't call the Anthropic API ({error}). "
+                 "Run `ant auth login`, or set ANTHROPIC_API_KEY.")
+    except TypeError as error:
+        # With no credentials at all, the SDK raises TypeError("Could not
+        # resolve authentication method ...") when the request is built.
+        if "authentication method" not in str(error):
+            raise
+        sys.exit("No Anthropic API credentials found. Run `ant auth login`, "
+                 "or set ANTHROPIC_API_KEY.")
+
+
+# Answer one question: retrieve, optionally generate a grounded answer, then
+# print as text or JSON.
 #   question:  the question.
 #   chunks:    the local index's chunks, or None when searching Postgres.
 #   args:      the parsed command line.
 def answer(question: str, chunks: list[Chunk] | None, args: argparse.Namespace) -> None:
     hits = retrieve(question, chunks, args)
+    result = generate_or_exit(question, hits) if args.answer else None
     if args.json:
-        print(hits_to_json(question, hits))
+        print(hits_to_json(question, hits, result))
+    elif result is not None:
+        print_answer(result, args.width)
     else:
         print_hits(question, hits, args.width)
 
@@ -171,7 +249,8 @@ def ask_interactively(chunks: list[Chunk] | None, args: argparse.Namespace) -> N
 # Read the command line.
 # Returns the parsed arguments: question (words of the question, empty for
 # interactive mode), k (results to return, example: 5), mode ("hybrid" or
-# "dense"), rerank, store ("file" or "postgres"), docs, index, json and width.
+# "dense"), rerank, store ("file" or "postgres"), docs, index, json, width and
+# answer (write a cited answer with Claude instead of listing chunks).
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Query the document store.")
     parser.add_argument("question", nargs="*", help="question (omit for interactive mode)")
@@ -186,6 +265,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--index", type=Path, default=DEFAULT_INDEX)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--width", type=int, default=110)
+    parser.add_argument("--answer", action="store_true",
+                        help="write a cited answer from the retrieved chunks with Claude, or say "
+                             "the documents don't contain it (needs Anthropic API credentials)")
     return parser.parse_args()
 
 
