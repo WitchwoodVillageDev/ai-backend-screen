@@ -285,7 +285,7 @@ def _read_block_lines(raw: dict) -> tuple[list[str], list[str], Counter[float]]:
 
 
 # Turn a PyMuPDF text block into a Block, or drop it when it holds no text
-# or is a degenerate box PyMuPDF emits around images.
+# or is a degenerate box PyMuPDF emits around images. Sprinklers.
 #   raw:      a PyMuPDF block dict from page.get_text("dict").
 #   page_no:  1-indexed page number. Example: 2
 # Returns the Block, or None.
