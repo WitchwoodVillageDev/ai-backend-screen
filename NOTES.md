@@ -26,11 +26,28 @@ pgvector (optional): `docker compose up -d --wait`, then `python ingest.py --sto
 and `python query.py --store postgres [--rerank] "..."`. `python screen.py [--store postgres]`
 still works. Its TODO functions now call the same pipeline.
 
-The first run downloads two small local models from Hugging Face. Both run on CPU through
-ONNX, with no torch and no API key:
-`BAAI/bge-small-en-v1.5` for embeddings (384-d, ~130 MB) and
-`Xenova/ms-marco-MiniLM-L-6-v2` as an optional cross-encoder reranker (~80 MB).
-Ingest takes about 11 s, mostly model load. A query takes about 1 s.
+Retrieval uses two small models that run on your own computer, so documents and questions
+never leave it (only `--answer` sends the retrieved chunks to the Claude API). The fastembed
+library downloads each one from Hugging Face the first time it's needed:
+
+| Model | Job | Download |
+|---|---|---|
+| `BAAI/bge-small-en-v1.5`, as the quantized copy `Qdrant/bge-small-en-v1.5-onnx-Q` | Embeddings: turns each chunk and question into 384 numbers that represent its meaning | ~67 MB |
+| `Xenova/ms-marco-MiniLM-L-6-v2` | Cross-encoder reranker, used only with `--rerank` and by `evaluate.py` | ~80–92 MB |
+
+* **CPU only, no PyTorch.** Both are ONNX files run by `onnxruntime`, so no graphics card is
+  needed and the multi-gigabyte PyTorch install is avoided. *Quantized* means the model's
+  numbers are stored at lower precision: a smaller, faster file at a very small cost in
+  accuracy.
+* **No account or API key** is needed for retrieval.
+* **Where the downloads go.** fastembed keeps them in the system's temporary folder
+  (`/tmp/fastembed_cache` on Linux, under `%TEMP%` on Windows). If that folder is cleared,
+  the next run downloads them again.
+* **Timing, measured on a cloud Linux machine (yours will differ).** Building the index
+  takes about 11–14 s, mostly loading the embedding model. A query takes about 1 s; the
+  first `--rerank` in a process adds about 8 s to load the reranker. In interactive mode
+  (`python query.py` with no question) the models stay loaded, so later questions take
+  about 0.5 s even with reranking.
 
 | File | Role |
 |---|---|
@@ -112,10 +129,31 @@ position. Here the boundaries are structural (row, bullet, footnote, section), a
 context header supplies what overlap would otherwise carry. Overlap would mostly mean
 duplicate near-identical hits in the top-k.
 
-**Size.** Section text is capped at 900 characters (~200 tokens). Footnote appendices can
-take a chunk to about 1,300 characters (~300 tokens), still well under bge's 512-token
-limit. The median chunk is ~280 characters. Small chunks suit fact-lookup questions on
-documents this dense. The cost is that broad questions need a larger k.
+**Size.** Section text is capped at 900 characters (~200 tokens; a token is a word piece,
+about 4–5 characters here). Footnote appendices can take a chunk to about 1,300 characters
+(~300 tokens), still well under the 512 tokens the embedding model reads; it ignores
+anything beyond that. The median chunk is ~280 characters, two or three sentences.
+
+**Small chunks suit specific questions; broad questions need a larger k.** *k* is the
+number of chunks a search returns (`query.py -k`, default 5; `--answer` gives the model
+the top 5).
+
+* **Specific questions are answered by one small chunk.** "What is the maximum width of a
+  Defender Series double-hung window?" is answered by a single table row, which ranks first.
+  A small chunk about one thing also gets a clear embedding; a large chunk mixing several
+  topics gets a blurred average that matches none of them well. Most of the test questions
+  are specific, which is why k=3 is enough for them.
+* **Broad questions are answered by several chunks.** "What hardware options does Impervia
+  offer?" is spread across three chunks: casement and awning hardware (p.2), the cam-action
+  lock (p.2) and patio door hardware (p.3). With `--rerank`, the top 3 contains only the
+  patio door chunk; the top 8 adds casement and awning hardware at #6 but still misses the
+  cam-action lock, whose section ("Sliding, Single & Double-Hung") never says "hardware"
+  and so doesn't reach the 20 candidates the reranker scores. A broad question needs a
+  larger k, and even then can miss parts, so its answer can be incomplete.
+* **The trade-off.** Larger chunks would cover broad questions in fewer results but make
+  specific facts harder to find. These spec sheets are mostly asked about specific facts,
+  so small chunks win here. For broad questions, the fixes are a larger k, more reranker
+  candidates, or the per-product retrieval and metadata filters under "What I'd improve next".
 
 ## Retrieval
 
